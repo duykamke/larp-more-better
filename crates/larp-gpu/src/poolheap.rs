@@ -82,13 +82,17 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
-    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_HEAP_TIER_2,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_HEAP_TIER_2,
     D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_REGION_SIZE,
     D3D12_TILED_RESOURCE_COORDINATE, D3D12_TILED_RESOURCES_TIER_2, D3D12_TILED_RESOURCES_TIER_3, ID3D12Heap, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-    DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_TYPELESS,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+    DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G8X24_TYPELESS,
+    DXGI_FORMAT_R32G32_TYPELESS, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
 };
 
 const PAGE: usize = 64 << 10;
@@ -834,18 +838,109 @@ fn is_rr_guide_target(desc: &D3D12_RESOURCE_DESC) -> bool {
         )
 }
 
-/// Exempts G-buffer guide targets from shared alias-pool heaps whenever the host is DLSS-RR
-/// capable (`dlss::rr_capable()`) so their host backing remains unpooled (`HostTexture::pooled() == false`)
-/// even across live SR->RR runtime toggles without restart.
-fn exempt_from_pool(object: usize, desc: &D3D12_RESOURCE_DESC, rr_enabled: bool) -> bool {
-    rr_enabled && (crate::gbuffer::guide_slot(object).is_some() || is_rr_guide_target(desc))
+fn dims_match_rr(w: u64, h: u32, target: [u32; 2]) -> bool {
+    let tw = u64::from(target[0]);
+    let th = target[1];
+    // Exact or small tile-aligned padding (<=64 px) used by title render/grid targets.
+    w >= tw && w <= tw.next_multiple_of(64) && h >= th && h <= th.next_multiple_of(64)
+}
+
+/// Tight predicate identifying textures that `rrraw` requires to have unpooled
+/// (`HostTexture::pooled() == false`) backing so raw-reflection passes stay `raw=true`
+/// while the rest of the alias pool shares memory.
+fn is_rr_raw_target(desc: &D3D12_RESOURCE_DESC, render: Option<[u32; 2]>) -> bool {
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.DepthOrArraySize != 1
+        || desc.SampleDesc.Count > 1
+        || desc.MipLevels > 1
+    {
+        return false;
+    }
+    let has_uav = desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    let has_rt = desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    let has_ds = desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    let deny_srv = desc.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+    let (w, h) = (desc.Width, desc.Height);
+
+    // 1. Exposure target ([1, 1], energy.rs): tiny (<= 8x8), < 0.5 MiB total.
+    if w <= 8 && h <= 8 && (has_uav || has_rt) && !has_ds {
+        return true;
+    }
+
+    let (is_render, is_grid) = match render {
+        Some(r) => {
+            let half = [r[0].div_ceil(2), r[1].div_ceil(2)];
+            (dims_match_rr(w, h, r), dims_match_rr(w, h, half))
+        }
+        None => {
+            let ns = w != u64::from(h) && w >= 512 && h >= 288 && w <= 3840 && h <= 2160;
+            (ns, ns)
+        }
+    };
+    if !is_render && !is_grid {
+        return false;
+    }
+
+    // 2. Readable depth targets (boot_trace::depth, water_depth) at full render size only.
+    if is_render && has_ds && !deny_srv {
+        return matches!(
+            desc.Format,
+            DXGI_FORMAT_R32_TYPELESS
+                | DXGI_FORMAT_R32G8X24_TYPELESS
+                | DXGI_FORMAT_R32_FLOAT
+                | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+        );
+    }
+
+    // 3. Compute-written RT outputs, rays, owners, and hit-distance (render or half-res grid).
+    if has_uav && !has_ds {
+        if matches!(
+            desc.Format,
+            DXGI_FORMAT_R32_UINT
+                | DXGI_FORMAT_R32_TYPELESS
+                | DXGI_FORMAT_R16G16_FLOAT
+                | DXGI_FORMAT_R16G16_TYPELESS
+        ) {
+            return true;
+        }
+        // 4. Full render-res compute-written reflection samples (R11G11B10_FLOAT) & glass layer.
+        if is_render
+            && matches!(
+                desc.Format,
+                DXGI_FORMAT_R11G11B10_FLOAT
+                    | DXGI_FORMAT_R32G32_UINT
+                    | DXGI_FORMAT_R32G32_TYPELESS
+            )
+        {
+            return true;
+        }
+    }
+
+    // 5. Glass layer if written via RT instead of UAV (1-2 textures max).
+    is_render
+        && has_rt
+        && !has_ds
+        && matches!(desc.Format, DXGI_FORMAT_R32G32_UINT | DXGI_FORMAT_R32G32_TYPELESS)
+}
+
+/// Exempts G-buffer guide targets (when DLSS-RR capable) and `rrraw` raw-reflection surfaces
+/// (when `rrraw::armed()`) from shared alias-pool heaps so their host backing remains unpooled
+/// (`HostTexture::pooled() == false`) while the rest of the alias pool shares memory.
+fn exempt_from_pool(
+    object: usize,
+    desc: &D3D12_RESOURCE_DESC,
+    rr_enabled: bool,
+    rr_raw: bool,
+) -> bool {
+    (rr_enabled && (crate::gbuffer::guide_slot(object).is_some() || is_rr_guide_target(desc)))
+        || (rr_raw && is_rr_raw_target(desc, crate::dlss::raw_render()))
 }
 
 fn place(
     address: usize, object: Option<usize>, desc: &D3D12_RESOURCE_DESC,
 ) -> Option<(Where, D3D12_RESOURCE_FLAGS)> {
     if let Some(obj) = object
-        && exempt_from_pool(obj, desc, crate::dlss::rr_capable())
+        && exempt_from_pool(obj, desc, crate::dlss::rr_capable(), crate::rrraw::armed())
     {
         return None;
     }
@@ -1305,6 +1400,9 @@ fn lay_out(
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
     let tier = options.TiledResourcesTier.0;
     let rr_enabled = crate::dlss::rr_capable();
+    let rr_raw = crate::rrraw::armed();
+    let mut exempted_count = 0usize;
+    let mut exempted_bytes = 0u64;
     let mut ones = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     let mut pages_of: Vec<Vec<[usize; 2]>> = Vec::new();
@@ -1312,7 +1410,9 @@ fn lay_out(
         // Use the newest registration. Earlier layouts are still tied to
         // their original objects by Place::object.
         let Some(m) = at.last() else { continue };
-        if exempt_from_pool(m.object, &m.desc, rr_enabled) {
+        if exempt_from_pool(m.object, &m.desc, rr_enabled, rr_raw) {
+            exempted_count += 1;
+            exempted_bytes = exempted_bytes.saturating_add((m.end - address) as u64);
             continue;
         }
         // One the title gave no pages has no memory of the pool's.
@@ -1511,6 +1611,7 @@ fn lay_out(
     LAST[1].store(own, Relaxed);
     LAST[2].store(held, Relaxed);
     let saved_mb = baseline_held.saturating_sub(held) >> 20;
+    let exempted_mib = exempted_bytes >> 20;
     if crate::hostmem::telemetry_enabled() {
         tracing::info!(
             target: "vram_telemetry",
@@ -1520,6 +1621,8 @@ fn lay_out(
             tiled,
             saved_mib = saved_mb,
             members = ones.len(),
+            exempted_count,
+            exempted_mib,
             baseline_bytes = baseline_held,
             reason = why,
             "alias_pool_layout: shared backing"
@@ -2015,7 +2118,7 @@ mod tiled_tests {
         let tier3 = D3D12_TILED_RESOURCES_TIER_3.0;
         let tier1 = D3D12_TILED_RESOURCES_TIER_1.0;
         for (budget, own) in [(14500, 4277), (11229, 2774)] {
-            let why = crate::cardmem::shares_by_need(true, budget << 20, own << 20, 0, false)
+            let why = crate::cardmem::shares_by_need(true, budget << 20, own << 20, 0)
                 .map(crate::cardmem::ShareNeed::why);
             let first = |vendor, tier| shared_backing(why, || tiled_gate(true, tier, vendor == 0x10de, false));
             assert_eq!(first(0x10de, tier2).map(|(_, tiled)| tiled), Some(true));
@@ -2023,7 +2126,7 @@ mod tiled_tests {
             assert_eq!(first(0x1002, tier2).map(|(_, tiled)| tiled), Some(false));
             assert_eq!(first(0x8086, tier2).map(|(_, tiled)| tiled), Some(false));
         }
-        let flagship = crate::cardmem::shares_by_need(true, 31419 << 20, 8000 << 20, 0, false)
+        let flagship = crate::cardmem::shares_by_need(true, 31419 << 20, 8000 << 20, 0)
             .map(crate::cardmem::ShareNeed::why);
         assert_eq!(shared_backing(flagship, || panic!("an unshared layout cannot tile")), None);
         assert!(!tiled_gate(false, tier2, true, false));
@@ -2755,24 +2858,75 @@ mod tiled_hardware_tests {
         let uav_only = rt_desc(DXGI_FORMAT_R8G8B8A8_UNORM, 2224, 1248, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 
         // When RR is enabled: full-res RGBA8 RT guide targets are exempted so pooled == false.
-        assert!(exempt_from_pool(0x1000, &guide_unorm, true));
-        assert!(exempt_from_pool(0x1000, &guide_srgb, true));
-        assert!(exempt_from_pool(0x1000, &guide_typeless, true));
+        assert!(exempt_from_pool(0x1000, &guide_unorm, true, false));
+        assert!(exempt_from_pool(0x1000, &guide_srgb, true, false));
+        assert!(exempt_from_pool(0x1000, &guide_typeless, true, false));
         // Non-guide members stay eligible for shared alias-pool packing.
-        assert!(!exempt_from_pool(0x1000, &motion_rg16f, true));
-        assert!(!exempt_from_pool(0x1000, &depth, true));
-        assert!(!exempt_from_pool(0x1000, &tiny_rt, true));
-        assert!(!exempt_from_pool(0x1000, &uav_only, true));
+        assert!(!exempt_from_pool(0x1000, &motion_rg16f, true, false));
+        assert!(!exempt_from_pool(0x1000, &depth, true, false));
+        assert!(!exempt_from_pool(0x1000, &tiny_rt, true, false));
+        assert!(!exempt_from_pool(0x1000, &uav_only, true, false));
         // When RR is disabled (DLSS-SR / FSR / XeSS / Own): zero exemptions.
-        assert!(!exempt_from_pool(0x1000, &guide_unorm, false));
-        assert!(!exempt_from_pool(0x1000, &guide_srgb, false));
-        assert!(!exempt_from_pool(0x1000, &guide_typeless, false));
+        assert!(!exempt_from_pool(0x1000, &guide_unorm, false, false));
+        assert!(!exempt_from_pool(0x1000, &guide_srgb, false, false));
+        assert!(!exempt_from_pool(0x1000, &guide_typeless, false, false));
 
         // Live SR->RR toggle safety: when rr_capable() is true (even if booted in SR), full-res RGBA8 RT targets
         // remain unpooled before gbuffer::guide_slot has even registered them.
         crate::dlss::ask_upscaler(Some(crate::dlss::DLSS_RR));
         assert!(crate::dlss::rr_capable());
-        assert!(exempt_from_pool(0x9999, &guide_unorm, crate::dlss::rr_capable()));
+        assert!(exempt_from_pool(0x9999, &guide_unorm, crate::dlss::rr_capable(), false));
         crate::dlss::ask_upscaler(None);
+    }
+
+    #[test]
+    fn rr_raw_targets_are_tightly_exempted_from_shared_pool() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        let desc = |format, width, height, mips, flags| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: mips,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: flags,
+            ..Default::default()
+        };
+        let render = Some([2560, 1088]);
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        let ds = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        let deny_srv = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+
+        // Exposure [1, 1] UAV/RT exempted; 32x32 LUTs pooled.
+        assert!(is_rr_raw_target(&desc(DXGI_FORMAT_R16G16B16A16_FLOAT, 1, 1, 1, uav), render));
+        assert!(!is_rr_raw_target(&desc(DXGI_FORMAT_R16G16B16A16_FLOAT, 32, 32, 1, uav), render));
+
+        // Render & half-render grid R32 / R16G16 UAV exempted; RT-only R16G16 (motion) pooled.
+        assert!(is_rr_raw_target(&desc(DXGI_FORMAT_R32_UINT, 2560, 1088, 1, uav), render));
+        assert!(is_rr_raw_target(&desc(DXGI_FORMAT_R32_TYPELESS, 1280, 544, 1, uav), render));
+        assert!(is_rr_raw_target(&desc(DXGI_FORMAT_R16G16_FLOAT, 1280, 544, 1, uav), render));
+        assert!(!is_rr_raw_target(&desc(DXGI_FORMAT_R16G16_FLOAT, 2560, 1088, 1, rt), render));
+
+        // Render R11G11B10 UAV / R32G32 / readable DS depth exempted.
+        assert!(is_rr_raw_target(&desc(DXGI_FORMAT_R11G11B10_FLOAT, 2560, 1088, 1, uav), render));
+        assert!(is_rr_raw_target(&desc(DXGI_FORMAT_R32G32_UINT, 2560, 1088, 1, uav), render));
+        assert!(is_rr_raw_target(&desc(DXGI_FORMAT_R32G32_UINT, 2560, 1088, 1, rt), render));
+        assert!(is_rr_raw_target(&desc(DXGI_FORMAT_R32_TYPELESS, 2560, 1088, 1, ds), render));
+        assert!(is_rr_raw_target(&desc(DXGI_FORMAT_R32G8X24_TYPELESS, 2560, 1088, 1, ds), render));
+
+        // Tightened exclusions stay pooled: HDR RGBA16F/RGBA32F, RT-only R11G11B10,
+        // UAV-only R32_FLOAT/RGBA8, DENY_SRV depth, multi-mip, output-res, square shadows.
+        assert!(!is_rr_raw_target(&desc(DXGI_FORMAT_R16G16B16A16_FLOAT, 2560, 1088, 1, uav), render));
+        assert!(!is_rr_raw_target(&desc(DXGI_FORMAT_R32G32B32A32_FLOAT, 2560, 1088, 1, uav), render));
+        assert!(!is_rr_raw_target(&desc(DXGI_FORMAT_R11G11B10_FLOAT, 2560, 1088, 1, rt), render));
+        assert!(!is_rr_raw_target(&desc(DXGI_FORMAT_R11G11B10_FLOAT, 1280, 544, 1, uav), render));
+        assert!(!is_rr_raw_target(&desc(DXGI_FORMAT_R32_FLOAT, 2560, 1088, 1, uav), render));
+        assert!(!is_rr_raw_target(&desc(DXGI_FORMAT_R8G8B8A8_UNORM, 2560, 1088, 1, uav), render));
+        assert!(!is_rr_raw_target(&desc(DXGI_FORMAT_R32_TYPELESS, 2560, 1088, 1, ds | deny_srv), render));
+        assert!(!is_rr_raw_target(&desc(DXGI_FORMAT_R11G11B10_FLOAT, 2560, 1088, 2, uav), render));
+        assert!(!is_rr_raw_target(&desc(DXGI_FORMAT_R11G11B10_FLOAT, 5120, 2160, 1, uav), render));
+        assert!(!is_rr_raw_target(&desc(DXGI_FORMAT_R32_TYPELESS, 2048, 2048, 1, ds), render));
     }
 }

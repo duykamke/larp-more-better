@@ -204,7 +204,24 @@ impl Bound {
 pub(super) const SHARED_BINDING: &str = "a raw reflection binding lies in shared pool memory";
 
 pub(super) fn require_own(copy: &HostTexture) -> Result<(), &'static str> {
-    if copy.pooled() { Err(SHARED_BINDING) } else { Ok(()) }
+    if copy.pooled() {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            // SAFETY: `copy.texture` is a live D3D12 resource.
+            let desc = unsafe { copy.texture.GetDesc() };
+            tracing::warn!(
+                format = desc.Format.0,
+                width = desc.Width,
+                height = desc.Height,
+                mips = desc.MipLevels,
+                flags = desc.Flags.0,
+                "rrraw: SHARED_BINDING hit on pooled texture (logged once)"
+            );
+        });
+        Err(SHARED_BINDING)
+    } else {
+        Ok(())
+    }
 }
 
 fn bound(lookup: Lookup<'_>, slot: Slot) -> Option<Bound> {

@@ -1468,11 +1468,7 @@ fn by_card() -> Option<&'static str> {
                 threshold >> 20,
                 crate::host::on_wine(),
                 if !decision.share && by_need_budget(!crate::host::on_wine() && asked.is_none(), budget) {
-                    if crate::rrraw::armed() {
-                        "; sharing can still turn on under local memory pressure".to_owned()
-                    } else {
-                        format!("; sharing can still turn on above {SHARE_OVER}% of budget or under local memory pressure")
-                    }
+                    format!("; sharing can still turn on above {SHARE_OVER}% of budget or under local memory pressure")
                 } else {
                     String::new()
                 }
@@ -1499,7 +1495,10 @@ pub(crate) fn may_share_by_need() -> bool {
 
 pub(crate) fn share_pool_of(own: u64, figures: Option<Figures>, non_alias_local: u64) -> Option<&'static str> {
     share_pool_why().or_else(|| {
-        let need = shares_by_need(!crate::host::on_wine() && share_asked().is_none(), figures?.budget, own, non_alias_local, crate::rrraw::armed())?;
+        // `poolheap::exempt_from_pool` keeps `rrraw`'s own surfaces unpooled,
+        // so 16 GB cards can safely share the rest of the alias pool even when
+        // Beer raw reflections are armed (opt out via `LARP_ALIAS_SHARE=0`).
+        let need = shares_by_need(!crate::host::on_wine() && share_asked().is_none(), figures?.budget, own, non_alias_local)?;
         let why = need.why();
         // Member size is stable across placements. A pressure sample can
         // include transient caches and own backing from the previous layout.
@@ -1532,11 +1531,11 @@ impl ShareNeed {
     }
 }
 
-pub(crate) fn shares_by_need(native_auto: bool, budget: u64, own: u64, non_alias_local: u64, raw_title_armed: bool) -> Option<ShareNeed> {
+pub(crate) fn shares_by_need(native_auto: bool, budget: u64, own: u64, non_alias_local: u64) -> Option<ShareNeed> {
     if !by_need_budget(native_auto, budget) {
         return None;
     }
-    if !raw_title_armed && own > budget * SHARE_OVER / 100 {
+    if own > budget * SHARE_OVER / 100 {
         return Some(ShareNeed::Size);
     }
     let total = own.saturating_add(non_alias_local);
@@ -1731,41 +1730,41 @@ mod share_tests {
     use super::{ShareNeed, parse_alias_share_override, share_decision, shares_by_need};
 
     #[test]
-    fn raw_title_mode_keeps_own_memory_over_the_size_line() {
+    fn sixteen_gb_card_shares_over_size_line_with_explicit_opt_out() {
         let budget = 15209 << 20;
         let own = 3_441_229_824;
-        assert_eq!(shares_by_need(true, budget, own, 0, false), Some(ShareNeed::Size));
-        assert_eq!(shares_by_need(true, budget, own, 0, true), None);
-        assert_eq!(shares_by_need(true, budget, own, budget * 85 / 100, true), Some(ShareNeed::Headroom));
-        assert_eq!(shares_by_need(true, 8192 << 20, 2048 << 20, 3200 << 20, true), Some(ShareNeed::WorldReserve));
+        assert_eq!(shares_by_need(true, budget, own, 0), Some(ShareNeed::Size));
+        assert_eq!(shares_by_need(false, budget, own, 0), None);
+        assert_eq!(shares_by_need(true, budget, 1000 << 20, budget * 85 / 100), Some(ShareNeed::Headroom));
+        assert_eq!(shares_by_need(true, 8192 << 20, 1000 << 20, 4200 << 20), Some(ShareNeed::WorldReserve));
     }
 
     #[test]
     fn a_larger_card_shares_its_pool_only_where_the_pool_takes_much_of_it() {
         let mb = |n: u64| n << 20;
         // A 2,774 MiB layout at this budget exceeds 20%.
-        assert_eq!(shares_by_need(true, mb(11229), mb(2774), 0, false), Some(ShareNeed::Size));
-        assert!(shares_by_need(true, mb(31419), mb(7000), mb(30000), false).is_none());
-        assert!(shares_by_need(true, mb(14500), mb(1000), mb(11325), false).is_none());
-        assert_eq!(shares_by_need(true, mb(14500), mb(1000), mb(11325) + 1, false), Some(ShareNeed::Headroom));
-        assert!(shares_by_need(true, mb(8192), mb(1000), mb(4120), false).is_none());
-        assert_eq!(shares_by_need(true, mb(8192), mb(1000), mb(4120) + 1, false), Some(ShareNeed::WorldReserve));
-        assert!(shares_by_need(true, mb(9216), mb(1000), mb(5400), false).is_none());
-        assert!(shares_by_need(true, mb(11323), mb(5500), 0, false).is_some());
-        assert!(shares_by_need(true, mb(11323), mb(3400), 0, false).is_some());
-        assert!(shares_by_need(true, mb(12200), mb(3400), 0, false).is_some());
-        assert!(shares_by_need(true, mb(11323), mb(1800), 0, false).is_none());
+        assert_eq!(shares_by_need(true, mb(11229), mb(2774), 0), Some(ShareNeed::Size));
+        assert!(shares_by_need(true, mb(31419), mb(7000), mb(30000)).is_none());
+        assert!(shares_by_need(true, mb(14500), mb(1000), mb(11325)).is_none());
+        assert_eq!(shares_by_need(true, mb(14500), mb(1000), mb(11325) + 1), Some(ShareNeed::Headroom));
+        assert!(shares_by_need(true, mb(8192), mb(1000), mb(4120)).is_none());
+        assert_eq!(shares_by_need(true, mb(8192), mb(1000), mb(4120) + 1), Some(ShareNeed::WorldReserve));
+        assert!(shares_by_need(true, mb(9216), mb(1000), mb(5400)).is_none());
+        assert!(shares_by_need(true, mb(11323), mb(5500), 0).is_some());
+        assert!(shares_by_need(true, mb(11323), mb(3400), 0).is_some());
+        assert!(shares_by_need(true, mb(12200), mb(3400), 0).is_some());
+        assert!(shares_by_need(true, mb(11323), mb(1800), 0).is_none());
         // The by-need gate ends at a 16 GiB process budget.
-        assert!(shares_by_need(true, mb(14400), mb(3800), 0, false).is_some());
-        assert!(shares_by_need(true, mb(15200), mb(5855), 0, false).is_some());
-        assert!(shares_by_need(true, mb(16383), mb(5855), 0, false).is_some());
-        assert!(shares_by_need(true, mb(16384), mb(5855), 0, false).is_none());
-        assert!(shares_by_need(true, mb(16384), u64::MAX, 0, false).is_none());
-        assert!(shares_by_need(true, mb(23400), mb(5855), 0, false).is_none());
-        assert!(shares_by_need(true, mb(31000), mb(5855), 0, false).is_none());
+        assert!(shares_by_need(true, mb(14400), mb(3800), 0).is_some());
+        assert!(shares_by_need(true, mb(15200), mb(5855), 0).is_some());
+        assert!(shares_by_need(true, mb(16383), mb(5855), 0).is_some());
+        assert!(shares_by_need(true, mb(16384), mb(5855), 0).is_none());
+        assert!(shares_by_need(true, mb(16384), u64::MAX, 0).is_none());
+        assert!(shares_by_need(true, mb(23400), mb(5855), 0).is_none());
+        assert!(shares_by_need(true, mb(31000), mb(5855), 0).is_none());
         // An explicit override or Wine bypasses the by-need policy.
-        assert!(shares_by_need(false, mb(11323), mb(5500), 0, false).is_none());
-        assert!(shares_by_need(false, mb(15500), mb(15000), 0, false).is_none());
+        assert!(shares_by_need(false, mb(11323), mb(5500), 0).is_none());
+        assert!(shares_by_need(false, mb(15500), mb(15000), 0).is_none());
     }
 
     #[test]
