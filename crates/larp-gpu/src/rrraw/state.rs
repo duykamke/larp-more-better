@@ -837,7 +837,15 @@ impl BeerWork {
         (self.completed.layers, self.completed.layer_attempts)
     }
 
-    fn log_stamp_verdict(&mut self) {
+    fn should_log_verdict_info(
+        verdict: (bool, bool, u32, u32),
+        last_info: Option<(bool, bool, u32, u32)>,
+    ) -> bool {
+        let (matched, raw, _, _) = verdict;
+        !matched || !raw || last_info != Some(verdict)
+    }
+
+    fn log_stamp_verdict(&mut self, last_info: Option<&mut Option<(bool, bool, u32, u32)>>) {
         if let Some(matched) = self.stamp && self.pending_reports == 0 {
             let raw = self.raw();
             let (layers_ok, layers_attempted) = self.layer_counts();
@@ -845,13 +853,27 @@ impl BeerWork {
             if self.stamp_logged.replace(verdict) == Some(verdict) {
                 return;
             }
-            tracing::info!(
-                frame = self.frame.sequence, generation = self.frame.generation,
-                serial = self.frame.id, matched, raw, energy = self.completed.energy,
-                layers_ok, layers_attempted,
-                hit = self.hit, reconstructed = self.reconstructed, siblings = self.completed.siblings,
-                "LARP_RR_RAW_STAMP_VERDICT"
-            );
+            let emit_info = Self::should_log_verdict_info(verdict, last_info.as_deref().copied().flatten());
+            if let Some(slot) = last_info {
+                *slot = Some(verdict);
+            }
+            if emit_info {
+                tracing::info!(
+                    frame = self.frame.sequence, generation = self.frame.generation,
+                    serial = self.frame.id, matched, raw, energy = self.completed.energy,
+                    layers_ok, layers_attempted,
+                    hit = self.hit, reconstructed = self.reconstructed, siblings = self.completed.siblings,
+                    "LARP_RR_RAW_STAMP_VERDICT"
+                );
+            } else {
+                tracing::debug!(
+                    frame = self.frame.sequence, generation = self.frame.generation,
+                    serial = self.frame.id, matched, raw, energy = self.completed.energy,
+                    layers_ok, layers_attempted,
+                    hit = self.hit, reconstructed = self.reconstructed, siblings = self.completed.siblings,
+                    "LARP_RR_RAW_STAMP_VERDICT"
+                );
+            }
         }
     }
 }
@@ -860,6 +882,7 @@ struct Beer {
     generation: u64,
     next_id: u64,
     reset_pending: bool,
+    last_logged_verdict: Option<(bool, bool, u32, u32)>,
     frames: std::collections::VecDeque<BeerWork>,
     reports: std::collections::VecDeque<BootReport>,
 }
@@ -878,7 +901,14 @@ pub(crate) enum BootNote {
 
 impl Beer {
     const fn new() -> Self {
-        Self { generation: 1, next_id: 0, reset_pending: true, frames: std::collections::VecDeque::new(), reports: std::collections::VecDeque::new() }
+        Self {
+            generation: 1,
+            next_id: 0,
+            reset_pending: true,
+            last_logged_verdict: None,
+            frames: std::collections::VecDeque::new(),
+            reports: std::collections::VecDeque::new(),
+        }
     }
 
     fn frame(&mut self, sequence: u64, knobs: Knobs) -> BootFrame {
@@ -920,7 +950,8 @@ impl Beer {
                 None => Some(true),
             };
             let report = self.reports.pop_front().unwrap();
-            let Some(work) = self.work(report.frame) else { continue };
+            let Some(idx) = self.frames.iter().position(|work| work.frame == report.frame) else { continue };
+            let work = &mut self.frames[idx];
             work.pending_reports -= 1;
             if ran.is_none() {
                 work.failure.get_or_insert(Taint::Refused("the raw indirect count readback failed"));
@@ -928,10 +959,11 @@ impl Beer {
             if ran == Some(true) && let Some(failure) = work.completed.note(report.note) {
                 work.failure.get_or_insert(failure);
             }
-            work.log_stamp_verdict();
+            work.log_stamp_verdict(Some(&mut self.last_logged_verdict));
         }
     }
 
+    #[cfg(test)]
     fn completed_stamp(&mut self, id: u64, matched: bool) -> Option<&mut BeerWork> {
         let work = self.frames.iter_mut().find(|work| work.frame.id == id)?;
         work.stamp = Some(work.stamp.unwrap_or(true) && matched);
@@ -1063,9 +1095,15 @@ pub(crate) fn submitted_stamp_serial(serial: u64) -> u64 {
 pub(crate) fn stamped(serial: u64, matched: bool) {
     if boot_mode() {
         let mut beer = beer();
-        if let Some(work) = beer.completed_stamp(serial, matched) {
+        let beer = &mut *beer;
+        if let Some(idx) = beer.frames.iter().position(|work| work.frame.id == serial) {
+            let work = &mut beer.frames[idx];
+            work.stamp = Some(work.stamp.unwrap_or(true) && matched);
+            if !matched {
+                work.failure.get_or_insert(Taint::Stamp);
+            }
             // The original present may already have logged while its fence was pending.
-            work.log_stamp_verdict();
+            work.log_stamp_verdict(Some(&mut beer.last_logged_verdict));
         }
         return;
     }
@@ -2863,8 +2901,13 @@ mod tests {
         for recorded in [true, false] {
             assert_eq!(work.completed.note(BootNote::Producer(Producer::Layer { recorded })), None);
         }
-        work.log_stamp_verdict();
+        work.log_stamp_verdict(None);
         assert_eq!(work.stamp_logged, Some((true, true, 1, 2)));
+        assert!(BeerWork::should_log_verdict_info((true, true, 1, 2), None));
+        assert!(!BeerWork::should_log_verdict_info((true, true, 1, 2), Some((true, true, 1, 2))));
+        assert!(BeerWork::should_log_verdict_info((true, true, 2, 2), Some((true, true, 1, 2))));
+        assert!(BeerWork::should_log_verdict_info((false, false, 1, 2), Some((false, false, 1, 2))));
+        assert!(BeerWork::should_log_verdict_info((true, false, 1, 2), Some((true, false, 1, 2))));
     }
 
     #[test]

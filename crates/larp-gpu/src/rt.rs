@@ -857,7 +857,8 @@ impl Drop for PooledUav {
 fn take_transient_uav(size: u64, srv_decay: bool, what: &'static str) -> Option<PooledUav> {
     let need = size.max(256).next_multiple_of(256);
     if !crate::perf_flags::rt_transient_pool() {
-        let res = buffer(need, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, what)?;
+        let initial = if srv_decay { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
+        let res = buffer(need, initial, what)?;
         // SAFETY: live buffer.
         let gpu = unsafe { res.GetGPUVirtualAddress() };
         return Some(PooledUav { resource: Some(res), gpu, cap: need, srv_decay, poolable: false });
@@ -4614,6 +4615,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
         let (from_range, ranges) = (from.range.as_ref().map(RangeOwner::arc), from.ranges.clone());
         let from_updatable = from.updatable;
+        let decoded_ibs = from.submitted.load(Ordering::Acquire).then(|| from.decoded_ibs.clone()).flatten();
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
             gone(m, dest);
             return;
@@ -4787,7 +4789,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 own_compact_tracked: false,
                 compacted,
                 updated,
-                decoded_ibs: None,
+                decoded_ibs,
                 struct_gen: next_struct_gen(),
                 record_id: 0,
                 submitted: committed_flag(),
@@ -5928,23 +5930,53 @@ fn finish_instance_inputs(
     cached_ib_resources: &[ID3D12Resource], barriers: &mut Vec<D3D12_RESOURCE_BARRIER>,
 ) {
     if !written_pooled.is_empty() || !cached_ib_resources.is_empty() {
-        barriers.clear();
-        barriers.reserve(written_pooled.len() + cached_ib_resources.len() + 2);
-        if !instances_prepared.arrays.is_empty() {
-            barriers.push(uav_barrier_for(&ready.counts));
-            barriers.push(uav_barrier_for(&ready.copies._pool));
+        if crate::perf_flags::rt_parallel_blas() {
+            let mut enhanced = Vec::with_capacity(written_pooled.len() + cached_ib_resources.len() + 2);
+            if !instances_prepared.arrays.is_empty() {
+                enhanced.push(crate::barriers::Buffer::whole(
+                    [crate::barriers::SYNC_COMPUTE_SHADING, crate::barriers::SYNC_COMPUTE_SHADING | crate::barriers::SYNC_BUILD_RTAS],
+                    [crate::barriers::ACCESS_UNORDERED_ACCESS, crate::barriers::ACCESS_COMMON],
+                    &ready.counts,
+                ));
+                enhanced.push(crate::barriers::Buffer::whole(
+                    [crate::barriers::SYNC_COMPUTE_SHADING, crate::barriers::SYNC_COMPUTE_SHADING | crate::barriers::SYNC_BUILD_RTAS],
+                    [crate::barriers::ACCESS_UNORDERED_ACCESS, crate::barriers::ACCESS_COMMON],
+                    &ready.copies._pool,
+                ));
+            }
+            enhanced.extend(
+                written_pooled
+                    .iter()
+                    .map(PooledUav::resource)
+                    .chain(cached_ib_resources.iter())
+                    .map(|w| {
+                        crate::barriers::Buffer::whole(
+                            [crate::barriers::SYNC_COMPUTE_SHADING, crate::barriers::SYNC_BUILD_RTAS],
+                            [crate::barriers::ACCESS_UNORDERED_ACCESS, crate::barriers::ACCESS_SHADER_RESOURCE],
+                            w,
+                        )
+                    }),
+            );
+            crate::barriers::record_buffers(l, &enhanced);
+        } else {
+            barriers.clear();
+            barriers.reserve(written_pooled.len() + cached_ib_resources.len() + 2);
+            if !instances_prepared.arrays.is_empty() {
+                barriers.push(uav_barrier_for(&ready.counts));
+                barriers.push(uav_barrier_for(&ready.copies._pool));
+            }
+            barriers.extend(
+                written_pooled
+                    .iter()
+                    .map(PooledUav::resource)
+                    .chain(cached_ib_resources.iter())
+                    .map(|w| {
+                        transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+                    }),
+            );
+            // SAFETY: an open list, live buffers in unordered access.
+            unsafe { l.list.ResourceBarrier(barriers) };
         }
-        barriers.extend(
-            written_pooled
-                .iter()
-                .map(PooledUav::resource)
-                .chain(cached_ib_resources.iter())
-                .map(|w| {
-                    transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
-                }),
-        );
-        // SAFETY: an open list, live buffers in unordered access.
-        unsafe { l.list.ResourceBarrier(barriers) };
         for w in written_pooled.drain(..) {
             l.hold(Box::new(w));
         }
@@ -6292,6 +6324,28 @@ fn prevalidate_rt_builds(jobs: &mut [Job], pre_refused: &mut [bool], pre_evicted
     }
 }
 
+/// Orders prior title shader/copy writes before RT geometry decode compute dispatches.
+/// Uses a scoped Enhanced Barrier under `rt_parallel_blas()` instead of a legacy global
+/// `uav_barrier()` that drains unrelated graphics/RT waves.
+#[inline]
+unsafe fn rt_pre_decode_barrier(l: &HostList) {
+    if crate::perf_flags::rt_parallel_blas() {
+        // SAFETY: an open list; valid queue-scoped sync/access masks.
+        unsafe {
+            rt_global_barrier(
+                l,
+                rt_pre_shading_sync(l) | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW | D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            );
+        }
+    } else {
+        // SAFETY: an open list.
+        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    }
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn decode_job_inputs(
@@ -6310,14 +6364,14 @@ fn decode_job_inputs(
         if ib_bytes == 0 || ib_bytes > 16 * 1024 * 1024 {
             continue;
         }
-        let Some(buf) = buffer(ib_bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing cached decoded ibs") else {
+        let Some(buf) = buffer(ib_bytes, D3D12_RESOURCE_STATE_COMMON, "ray tracing cached decoded ibs") else {
             continue;
         };
         if !pre_decode_ordered {
             crate::barriers::flush_for_dispatch(l);
             l.mark_work();
-            // SAFETY: an open list; decoders may read prior title shader writes.
-            unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+            // SAFETY: an open list; decoders may read prior title shader/copy writes.
+            unsafe { rt_pre_decode_barrier(l) };
             pre_decode_ordered = true;
         }
         if !decode_bound {
@@ -6364,9 +6418,9 @@ fn decode_job_inputs(
         if !pre_decode_ordered {
             crate::barriers::flush_for_dispatch(l);
             l.mark_work();
-            // The decoders can read title shader writes, just like the builds.
+            // The decoders can read title shader/copy writes, just like the builds.
             // SAFETY: an open list.
-            unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+            unsafe { rt_pre_decode_barrier(l) };
             pre_decode_ordered = true;
         }
         let base = out.gpu;
@@ -6518,7 +6572,32 @@ fn translate_job_instances(
             match synchronize {
                 InstanceWait::None => {}
                 InstanceWait::PriorWork => {
-                    if let Some(src_res) = source_uav {
+                    if crate::perf_flags::rt_parallel_blas() {
+                        let pre_sync = rt_pre_shading_sync(l).0 as u32;
+                        let pool_b = crate::barriers::Buffer::whole(
+                            [crate::barriers::SYNC_COMPUTE_SHADING, crate::barriers::SYNC_COMPUTE_SHADING],
+                            [crate::barriers::ACCESS_UNORDERED_ACCESS, crate::barriers::ACCESS_UNORDERED_ACCESS],
+                            &ready.copies._pool,
+                        );
+                        let counts_b = crate::barriers::Buffer::whole(
+                            [crate::barriers::SYNC_COMPUTE_SHADING, crate::barriers::SYNC_COMPUTE_SHADING],
+                            [crate::barriers::ACCESS_UNORDERED_ACCESS, crate::barriers::ACCESS_UNORDERED_ACCESS],
+                            &ready.counts,
+                        );
+                        if let Some(src_res) = source_uav {
+                            let src_b = crate::barriers::Buffer::whole(
+                                [pre_sync, crate::barriers::SYNC_COMPUTE_SHADING],
+                                [
+                                    crate::barriers::ACCESS_UNORDERED_ACCESS,
+                                    crate::barriers::ACCESS_SHADER_RESOURCE,
+                                ],
+                                src_res,
+                            );
+                            crate::barriers::record_buffers(l, &[pool_b, counts_b, src_b]);
+                        } else {
+                            crate::barriers::record_buffers(l, &[pool_b, counts_b]);
+                        }
+                    } else if let Some(src_res) = source_uav {
                         l.list.ResourceBarrier(&[
                             uav_barrier_for(&ready.copies._pool),
                             uav_barrier_for(&ready.counts),
@@ -6531,7 +6610,20 @@ fn translate_job_instances(
                         ]);
                     }
                 }
-                InstanceWait::SameArray => l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]),
+                InstanceWait::SameArray => {
+                    if crate::perf_flags::rt_parallel_blas() {
+                        crate::barriers::record_buffers(
+                            l,
+                            &[crate::barriers::Buffer::whole(
+                                [crate::barriers::SYNC_COMPUTE_SHADING, crate::barriers::SYNC_COMPUTE_SHADING],
+                                [crate::barriers::ACCESS_UNORDERED_ACCESS, crate::barriers::ACCESS_UNORDERED_ACCESS],
+                                &ready.copies._pool,
+                            )],
+                        );
+                    } else {
+                        l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+                    }
+                }
             }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
@@ -11884,5 +11976,38 @@ mod native_position_readback {
         let writes = POS[X_WRITTEN].load(Ordering::Relaxed) - start;
         assert_eq!(writes, if elide { 0 } else { 4 });
         eprintln!("BLAS position copy writes={writes} elided={elide}");
+    }
+
+    #[test]
+    fn rt_enhanced_decode_and_instance_barriers_close_cleanly_on_d3d12() {
+        let Some(host) = crate::host::host() else { return };
+        let Ok(list) = host.new_list() else { return };
+        let Some(buf_uav) = buffer(256, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "rt barrier test uav") else { return };
+        let Some(buf_common) = buffer(256, D3D12_RESOURCE_STATE_COMMON, "rt barrier test common") else { return };
+        unsafe {
+            rt_pre_decode_barrier(&list);
+        }
+        let pre_sync = unsafe { rt_pre_shading_sync(&list) }.0 as u32;
+        crate::barriers::record_buffers(
+            &list,
+            &[
+                crate::barriers::Buffer::whole(
+                    [crate::barriers::SYNC_COMPUTE_SHADING, crate::barriers::SYNC_COMPUTE_SHADING | crate::barriers::SYNC_BUILD_RTAS],
+                    [crate::barriers::ACCESS_UNORDERED_ACCESS, crate::barriers::ACCESS_COMMON],
+                    &buf_uav,
+                ),
+                crate::barriers::Buffer::whole(
+                    [crate::barriers::SYNC_COMPUTE_SHADING, crate::barriers::SYNC_BUILD_RTAS],
+                    [crate::barriers::ACCESS_UNORDERED_ACCESS, crate::barriers::ACCESS_SHADER_RESOURCE],
+                    &buf_common,
+                ),
+                crate::barriers::Buffer::whole(
+                    [pre_sync, crate::barriers::SYNC_COMPUTE_SHADING],
+                    [crate::barriers::ACCESS_UNORDERED_ACCESS, crate::barriers::ACCESS_SHADER_RESOURCE],
+                    &buf_uav,
+                ),
+            ],
+        );
+        unsafe { list.list.Close() }.expect("retail D3D12 Close() must succeed for rt enhanced barriers");
     }
 }
