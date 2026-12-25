@@ -295,17 +295,26 @@ fn pc_empty_hold() -> std::time::Duration {
 }
 
 /// Minimum idle dwell before a periodic soft-pressure sweep releases an empty
-/// `Kind::Card` heap (`LARP_CARD_HEAP_HOLD_S`, default 3 s) to avoid 1 Hz
-/// `CreateHeap` / destroy thrash across frame-to-frame transient buffers.
-fn card_empty_hold() -> std::time::Duration {
-    static HOLD: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+/// `Kind::Card` heap (`LARP_CARD_HEAP_HOLD_S`, default 3 s, or 1 s over target)
+/// to avoid 1 Hz `CreateHeap` / destroy thrash across frame-to-frame transient buffers.
+fn card_empty_hold_override() -> Option<std::time::Duration> {
+    static HOLD: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
     *HOLD.get_or_init(|| {
-        let secs = std::env::var("LARP_CARD_HEAP_HOLD_S")
+        std::env::var("LARP_CARD_HEAP_HOLD_S")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(3);
-        std::time::Duration::from_secs(secs)
+            .map(std::time::Duration::from_secs)
     })
+}
+
+fn card_empty_hold_with(explicit: Option<std::time::Duration>, over_target: bool) -> std::time::Duration {
+    explicit.unwrap_or_else(|| {
+        std::time::Duration::from_secs(if over_target { 1 } else { 3 })
+    })
+}
+
+fn card_empty_hold_for(over_target: bool) -> std::time::Duration {
+    card_empty_hold_with(card_empty_hold_override(), over_target)
 }
 
 #[inline]
@@ -823,10 +832,13 @@ fn trim_idle_at(
         }
     }
     if let Some(keep) = card_limit {
+        let over_target = crate::cardmem::figures_readonly(false)
+            .is_some_and(|f| f.budget != 0 && f.used > f.target());
+        let hold = card_empty_hold_for(over_target);
         for kind in CARD_KINDS {
             let mut heaps = Vec::new();
             trim_card_slots(&mut pool(kind).heaps, keep.min(kind.spares(dedicated)),
-                now, card_empty_hold(), |h| (h.empty(), h.empty_since), &mut heaps);
+                now, hold, |h| (h.empty(), h.empty_since), &mut heaps);
             released.extend(heaps.into_iter().map(|heap| (kind, heap)));
         }
     }
@@ -1385,6 +1397,9 @@ mod tests {
         assert!(!card_heap_ready_to_trim(true, Some(t0), t0 + Duration::from_millis(2_999), hold));
         assert!(card_heap_ready_to_trim(true, Some(t0), t0 + Duration::from_secs(3), hold));
         assert!(card_heap_ready_to_trim(true, None, t0, Duration::ZERO));
+        assert_eq!(card_empty_hold_with(None, false), Duration::from_secs(3));
+        assert_eq!(card_empty_hold_with(None, true), Duration::from_secs(1));
+        assert_eq!(card_empty_hold_with(Some(Duration::from_secs(5)), true), Duration::from_secs(5));
     }
 
     #[test]
